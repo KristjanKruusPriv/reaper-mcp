@@ -7,7 +7,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { LuaFactory } from 'wasmoon';
-import { sine, startJsfx, type Signal } from './__fixtures__/jsfx-runner.js';
+import { silence, sine, startJsfx, type Signal } from './__fixtures__/jsfx-runner.js';
 
 const BRIDGE_SRC = readFileSync(join(__dirname, '../../../reaper/mcp_bridge.lua'), 'utf8');
 const RENDER_LIB = readFileSync(join(__dirname, '../../../reaper/mcp_render_lib.lua'), 'utf8');
@@ -354,6 +354,27 @@ describe('MCP LUFS meter', () => {
   ])('%s (%d LUFS)', (_what, quiet, loud, quietSeconds, loudSeconds, expected) => {
     expect(Math.abs(measure([quietSeconds, sine(quiet)], [loudSeconds, sine(loud)]).integrated - expected)).toBeLessThan(0.06);
   }, 60_000);
+
+  // Seen live: what the running sums leave behind on a silent track read as -321 LUFS
+  it('reads -70 short-term and momentary on silence, also after sound, and keeps the integrated value', () => {
+    expect(measure([4, silence])).toMatchObject({ integrated: -70, shortTerm: -70, momentary: -70 });
+    const after = measure([4, sine(-20)], [4, silence]);
+    expect(after).toMatchObject({ shortTerm: -70, momentary: -70 });
+    expect(Math.abs(after.integrated + 20)).toBeLessThan(0.5); // only the fade-out blocks move it
+  });
+
+  it('floors what is under -70 LUFS and leaves what is above as it is', () => {
+    expect(measure([4, sine(-75)])).toMatchObject({ integrated: -70, shortTerm: -70, momentary: -70 });
+    const above = measure([4, sine(-69)]);
+    for (const window of ['integrated', 'shortTerm', 'momentary'] as const) expect(above[window]).toBeCloseTo(-69, 0);
+    expect(above.shortTerm).toBeGreaterThan(-69.1);
+  });
+
+  it('reads the level again when sound comes back after silence', () => {
+    const back = measure([1, sine(-20)], [4, silence], [4, sine(-30)]);
+    expect(back.shortTerm).toBeCloseTo(-30, 0);
+    expect(back.momentary).toBeCloseTo(-30, 0);
+  });
 
   describe('true-peak filter', () => {
     // Phases 3 and 4 are mirrored from the first 24 coefficients, as the JSFX does
