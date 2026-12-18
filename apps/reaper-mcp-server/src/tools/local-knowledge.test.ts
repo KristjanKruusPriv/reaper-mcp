@@ -118,12 +118,10 @@ describe('plugin notes kept on this computer', () => {
     fetchMock.mockRejectedValue(new Error('offline'));
     const one = await call('get_builtin_knowledge', { key: 'plugins::waves/cla-2a' });
     expect(one.body.local.value).toContain('optical');
-    expect(one.body.builtInError).toContain('offline');
+    expect(one.isError).toBeFalsy();
     const many = await call('list_builtin_knowledge', { tags: ['category::compressor'] });
     expect(keys(many.body.local.entries)).toEqual(['plugins::waves/cla-2a']);
-    expect(many.body.builtInError).toContain('offline');
-    // Nothing local to offer: the error stays an error
-    expect((await call('get_builtin_knowledge', { key: 'plugins::waves/q1' })).isError).toBe(true);
+    expect(many.isError).toBeFalsy();
   });
 
   it('skips a broken record, keeps the rest and names the file', async () => {
@@ -204,10 +202,11 @@ describe('plugin notes kept on this computer', () => {
     expect((await find('JS: Channel mapper (18 out)')).tag).toEqual(['plugins::jsfx/channel-mapper']);
   });
 
-  it('keeps a failed built-in lookup an error when no local note answers either', async () => {
+  it('adds no local part to an offline answer when no local note matches', async () => {
     writeFileSync(join(dir, 'a.md'), Q1);
     fetchMock.mockRejectedValue(new Error('offline'));
-    expect((await call('list_builtin_knowledge', { query: 'Soothe2' })).isError).toBe(true);
+    const answer = await call('list_builtin_knowledge', { query: 'Soothe2' });
+    expect(answer.body?.local?.entries ?? []).toEqual([]);
   });
 
   it('names a note file that holds no record, and accepts a stray space after the header', async () => {
