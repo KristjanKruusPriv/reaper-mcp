@@ -46,6 +46,11 @@ local items_lib_ok, items_lib = pcall(dofile, script_dir .. "mcp_items_lib.lua")
 -- One local (the main chunk is near Lua's 200-locals limit): the lib, or { load_error = why }.
 -- Lib wrappers added since the main chunk reached the 200-locals limit live here, one field each
 local ext = {}
+ext.fx_pending = function(value, lo, hi, was, asked)
+  if value == nil or value ~= was then return false end
+  local want = math.max(lo or asked, math.min(hi or asked, asked)) -- at its limit already: clamped, not late
+  return math.abs(value - want) > 1e-4 * math.max(1, math.abs(want))
+end
 -- What an FX parameter reads now, and the text the plugin shows for it. TrackFX_SetParam answers true
 -- even when the plugin clamps or snaps the value (seen live: ReaEQ, JSFX sliders), so writes report this.
 -- `was` is the value before the write: one that has not moved is unconfirmed, because some plugins take it
@@ -53,12 +58,31 @@ local ext = {}
 ext.read_fx_param = function(track, fx_idx, param_idx, was, asked)
   local value, lo, hi = reaper.TrackFX_GetParam(track, fx_idx, param_idx)
   local _, formatted = reaper.TrackFX_GetFormattedParamValue(track, fx_idx, param_idx, "")
-  local unmoved = false
-  if value ~= nil and value == was then
-    local want = math.max(lo or asked, math.min(hi or asked, asked)) -- at its limit already: clamped, not late
-    unmoved = math.abs(value - want) > 1e-4 * math.max(1, math.abs(want))
+  return value, formatted or "", ext.fx_pending(value, lo, hi, was, asked) or nil
+end
+ext.settle_fx = function(writes)
+  if plan_lib_ok and plan_lib.settle_fx then return plan_lib.settle_fx(reaper, writes, ext.fx_pending) end
+end
+-- A parameter name in one spelling: lower case, words apart ("Band_2 HPF.enabled", "bank0" -> "band 2 hpf enabled", "bank 0")
+ext.plain_name = function(name)
+  local s = (name or ""):lower():gsub("[%s_%./:%-]+", " "):gsub("(%a)(%d)", "%1 %2")
+  return (s:match("^%s*(.-)%s*$"))
+end
+-- The texts of a stepped parameter with the value each one stands for; nil when they are only numbers
+ext.param_options = function(track, fx_idx, p, lo, hi)
+  if not (reaper.TrackFX_GetParameterStepSizes and reaper.TrackFX_FormatParamValueNormalized) then return nil end
+  local ok, step = reaper.TrackFX_GetParameterStepSizes(track, fx_idx, p)
+  if not ok or not step or step <= 0 or not lo or not hi or hi <= lo then return nil end
+  local count = math.floor((hi - lo) / step + 0.5)
+  if count < 1 or count > 64 then return nil end
+  local options, named = {}, false
+  for k = 0, count do
+    local shown, text = reaper.TrackFX_FormatParamValueNormalized(track, fx_idx, p, k / count, "")
+    if not shown then return nil end
+    named = named or not tonumber(text)
+    options[k + 1] = { value = lo + k * step, text = text }
   end
-  return value, formatted or "", unmoved or nil
+  return named and options or nil
 end
 ext.recording = (function()
   local ok, lib = pcall(dofile, script_dir .. "mcp_recording_lib.lua")
@@ -424,6 +448,101 @@ end
 -- =============================================================================
 -- FX analysis helpers
 -- =============================================================================
+
+-- The parameter a write means by name: the whole name, in any case and with any separators. A part of a name is
+-- refused with the names it could mean, so a wrong guess never changes another parameter.
+-- Returns its index, or nil and why not.
+ext.param_by_name = function(track, fx_idx, wanted, cache)
+  local want = ext.plain_name(tostring(wanted))
+  if want == "" then return nil, "paramName is empty" end
+  local words, exact, found, near = {}, {}, {}, {}
+  for w in want:gmatch("%S+") do words[#words + 1] = " " .. w .. " " end
+  local key = tostring(track) .. ":" .. fx_idx
+  local names = cache[key]
+  if not names then
+    names = {}
+    for p = 0, reaper.TrackFX_GetNumParams(track, fx_idx) - 1 do
+      local _, name = reaper.TrackFX_GetParamName(track, fx_idx, p, "")
+      names[#names + 1] = { p, name, ext.plain_name(name) }
+    end
+    cache[key] = names
+  end
+  for _, entry in ipairs(names) do
+    local p, name, plain = table.unpack(entry)
+    if name == wanted then exact[#exact + 1] = entry end
+    if plain == want then found[#found + 1] = entry end
+    local all = true
+    for _, w in ipairs(words) do
+      if not (" " .. plain .. " "):find(w, 1, true) then all = false; break end
+    end
+    if all then near[#near + 1] = entry end
+  end
+  if #exact > 0 then found = exact end
+  if #found == 1 then return found[1][1] end
+  local list = #found > 0 and found or near
+  if #list == 0 then
+    return nil, 'no parameter is called "' .. tostring(wanted) .. '"; look it up with get_fx_parameters and namePattern'
+  end
+  local shown = {}
+  for i = 1, math.min(#list, 8) do shown[i] = list[i][1] .. ' "' .. list[i][2] .. '"' end
+  local reason = #found > 1 and " is ambiguous" or " is not a whole parameter name"
+  return nil, '"' .. tostring(wanted) .. '"' .. reason .. '. Nothing was set. It could be '
+    .. table.concat(shown, ", ") .. (#list > 8 and " and " .. (#list - 8) .. " more" or "")
+end
+-- Turns paramName and valueText of one write into paramIndex and value. Returns why it can't, or nil.
+ext.resolve_fx_write = function(w, cache)
+  if w.paramName == nil and w.valueText == nil then return nil end
+  if w.value ~= nil and w.valueText ~= nil then return "give value or valueText, not both" end
+  local track = w.trackIndex and reaper.GetTrack(0, w.trackIndex)
+  if not track then return "Track " .. tostring(w.trackIndex) .. " not found" end
+  if not w.fxIndex then return "fxIndex required" end
+  if w.paramName ~= nil then
+    if w.paramIndex ~= nil then
+      local _, name = reaper.TrackFX_GetParamName(track, w.fxIndex, w.paramIndex, "")
+      if ext.plain_name(name) ~= ext.plain_name(tostring(w.paramName)) then
+        return "Parameter " .. w.paramIndex .. ' is "' .. tostring(name) .. '", not "' .. tostring(w.paramName) .. '": give one of the two'
+      end
+    else
+      local index, why = ext.param_by_name(track, w.fxIndex, w.paramName, cache)
+      if not index then return why end
+      w.paramIndex = index
+    end
+  end
+  if w.paramIndex == nil then return "paramIndex or paramName required" end
+  if w.valueText ~= nil then
+    local _, lo, hi = reaper.TrackFX_GetParam(track, w.fxIndex, w.paramIndex)
+    local options = ext.param_options(track, w.fxIndex, w.paramIndex, lo, hi)
+    if not options then
+      -- A switch that only shows 1 and 0
+      local stepped, step = false, nil
+      if reaper.TrackFX_GetParameterStepSizes then stepped, step = reaper.TrackFX_GetParameterStepSizes(track, w.fxIndex, w.paramIndex) end
+      local switch = ({ on = 1, off = 0 })[tostring(w.valueText):lower():match("^%s*(.-)%s*$")]
+      if switch and stepped and step == 1 and lo == 0 and hi == 1 then w.value = switch; return nil end
+      return "Parameter " .. w.paramIndex .. " has no named choices: give value (" .. tostring(lo) .. " to " .. tostring(hi) .. ")"
+    end
+    local want, texts = tostring(w.valueText):lower():match("^%s*(.-)%s*$"), {}
+    for i, o in ipairs(options) do
+      if o.text:lower() == want then w.value = o.value; return nil end
+      texts[i] = o.text
+    end
+    return 'Parameter ' .. w.paramIndex .. ' has no choice "' .. tostring(w.valueText) .. '": ' .. table.concat(texts, ", ")
+  end
+  return nil
+end
+-- Before a write runs, so its edit view and its handler both see plain indices and values
+ext.resolve_fx_writes = function(cmd_type, params)
+  if cmd_type == "set_fx_parameter" then
+    params.unresolved = ext.resolve_fx_write(params, {})
+  elseif cmd_type == "set_multiple_fx_parameters" then
+    local updates = json_decode_array(params.updates)
+    if type(updates) ~= "table" then return end
+    params.updates = updates
+    local cache = {}
+    for _, u in ipairs(updates) do
+      if type(u) == "table" then u.unresolved = ext.resolve_fx_write(u, cache) end
+    end
+  end
+end
 
 -- Heuristic: detect if a parameter appears to be non-default.
 -- REAPER has no TrackFX_GetParamDefault API, so we use multiple signals.
@@ -822,15 +941,20 @@ function handlers.get_fx_parameters(params)
 
   -- Collect matching params
   local matched = {}
+  local wanted -- only these indices (the server reads writes back with it)
+  if type(params.paramIndices) == "string" then
+    wanted = {}
+    for i in params.paramIndices:gmatch("%d+") do wanted[tonumber(i)] = true end
+  end
   for p = 0, param_count - 1 do
     local _, pname = reaper.TrackFX_GetParamName(track, fx_idx, p)
     local val, min_val, max_val = reaper.TrackFX_GetParam(track, fx_idx, p)
     local _, formatted = reaper.TrackFX_GetFormattedParamValue(track, fx_idx, p)
 
-    local include = true
+    local include = not wanted or wanted[p] == true
 
     -- Name filter: case-insensitive substring
-    if name_pattern and not pname:lower():find(name_pattern, 1, true) then
+    if include and name_pattern and not pname:lower():find(name_pattern, 1, true) then
       include = false
     end
 
@@ -863,6 +987,10 @@ function handlers.get_fx_parameters(params)
   local result_params = {}
   for i = start_idx, end_idx do
     result_params[#result_params + 1] = matched[i]
+    if params.includeOptions then
+      local m = matched[i]
+      m.options = ext.param_options(track, fx_idx, m.index, m.minValue, m.maxValue)
+    end
   end
 
   return {
@@ -1025,10 +1153,11 @@ end
 function handlers.set_fx_parameter(params)
   local idx = params.trackIndex
   local fx_idx = params.fxIndex
+  if params.unresolved then return nil, params.unresolved end
   local param_idx = params.paramIndex
   local value = params.value
   if not idx or not fx_idx or not param_idx or not value then
-    return nil, "trackIndex, fxIndex, paramIndex, and value required"
+    return nil, "trackIndex, fxIndex, paramIndex (or paramName), and value (or valueText) required"
   end
 
   local track = reaper.GetTrack(0, idx)
@@ -1042,10 +1171,12 @@ function handlers.set_fx_parameter(params)
     return nil, "Failed to set param " .. param_idx .. " on FX " .. fx_idx
   end
 
+  ext.settle_fx({ { track = track, fxIndex = fx_idx, paramIndex = param_idx, was = was, asked = value } })
   reaper.Undo_EndBlock("MCP: Set FX parameter", -1)
   local now, formatted, unconfirmed = ext.read_fx_param(track, fx_idx, param_idx, was, value)
   return {
-    success = true, trackIndex = idx, fxIndex = fx_idx, paramIndex = param_idx,
+    success = true, trackIndex = idx, fxIndex = fx_idx, paramIndex = param_idx, asked = value,
+    name = select(2, reaper.TrackFX_GetParamName(track, fx_idx, param_idx, "")),
     value = now, formatted = formatted, unconfirmed = unconfirmed,
   }
 end
@@ -3541,6 +3672,7 @@ function handlers.setup_fx_chain(params)
   local added = 0
   local errors = {}
   local added_plugins = {}
+  local written = {}
 
   reaper.Undo_BeginBlock()
 
@@ -3572,15 +3704,11 @@ function handlers.setup_fx_chain(params)
                 param_errors[#param_errors + 1] = "Failed to set param " .. p.index
               else
                 param_values[#param_values + 1] = { index = p.index, was = was, asked = p.value }
+                written[#written + 1] = { track = track, fxIndex = fx_idx, paramIndex = p.index, was = was, asked = p.value }
               end
             end
           end
         end
-        for _, pv in ipairs(param_values) do
-          pv.value, pv.formatted, pv.unconfirmed = ext.read_fx_param(track, fx_idx, pv.index, pv.was, pv.asked)
-          pv.was, pv.asked = nil, nil
-        end
-
         local _, actual_name = reaper.TrackFX_GetFXName(track, fx_idx)
         added_plugins[#added_plugins + 1] = {
           pluginIndex = i - 1,
@@ -3598,7 +3726,14 @@ function handlers.setup_fx_chain(params)
     end
   end
 
+  ext.settle_fx(written)
   reaper.Undo_EndBlock("MCP: Setup FX chain (" .. added .. " plugins) on track " .. track_idx, -1)
+  for _, plugin in ipairs(added_plugins) do
+    for _, pv in ipairs(plugin.parameters or {}) do
+      pv.value, pv.formatted, pv.unconfirmed = ext.read_fx_param(track, plugin.fxIndex, pv.index, pv.was, pv.asked)
+      pv.was, pv.asked = nil, nil
+    end
+  end
 
   local result = {
     success = true,
@@ -3630,7 +3765,9 @@ function handlers.set_multiple_fx_parameters(params)
     local param_idx = u.paramIndex
     local value = u.value
 
-    if track_idx == nil or fx_idx == nil or param_idx == nil or value == nil then
+    if u.unresolved then
+      errors[#errors + 1] = "Track " .. tostring(track_idx) .. " fx " .. tostring(fx_idx) .. ": " .. u.unresolved
+    elseif track_idx == nil or fx_idx == nil or param_idx == nil or value == nil then
       errors[#errors + 1] = "update entry missing trackIndex, fxIndex, paramIndex, or value"
     else
       local track = reaper.GetTrack(0, track_idx)
@@ -3649,15 +3786,22 @@ function handlers.set_multiple_fx_parameters(params)
     end
   end
 
+  ext.settle_fx(written)
   reaper.Undo_EndBlock("MCP: Batch set " .. updated .. " FX parameters", -1)
 
   -- Read back after all writes: one parameter can move another (a mode switch, a linked band)
   local parameters = {}
+  local last = {} -- the last write of each parameter: only that one can still be on its way
+  for i, w in ipairs(written) do last[w.trackIndex .. ":" .. w.fxIndex .. ":" .. w.paramIndex] = i end
   for i, w in ipairs(written) do
     local now, formatted, unconfirmed = ext.read_fx_param(w.track, w.fxIndex, w.paramIndex, w.was, w.asked)
+    local final = last[w.trackIndex .. ":" .. w.fxIndex .. ":" .. w.paramIndex] == i
+    if not final then unconfirmed = nil end
+    local _, name = reaper.TrackFX_GetParamName(w.track, w.fxIndex, w.paramIndex, "")
+    local differs = final and now ~= nil and math.abs(now - w.asked) > 1e-4 * math.max(1, math.abs(w.asked))
     parameters[i] = {
-      trackIndex = w.trackIndex, fxIndex = w.fxIndex, paramIndex = w.paramIndex,
-      value = now, formatted = formatted, unconfirmed = unconfirmed,
+      trackIndex = w.trackIndex, fxIndex = w.fxIndex, paramIndex = w.paramIndex, name = name,
+      value = now, formatted = formatted, unconfirmed = unconfirmed, asked = differs and w.asked or nil,
     }
   end
 
@@ -3687,6 +3831,7 @@ function handlers.run_plan(params)
     return nil, "mcp_plan_lib.lua is not installed next to mcp_bridge.lua — run `reaper-mcp setup` and restart the bridge (" .. tostring(plan_lib) .. ")"
   end
   plan_ctx.snapshot_save = function(name) return handlers.snapshot_save({ name = name }) end
+  plan_ctx.settle_fx = ext.settle_fx
   plan_ctx.actions = actions_lib_ok and actions_lib or nil
   plan_ctx.kb_text = actions_lib_ok and read_kb_ini() or nil
   return plan_lib.run_plan(reaper, params, plan_ctx)
@@ -4021,7 +4166,13 @@ local project_fs = {
     return false
   end,
   dir_exists = function(path)
-    return os.rename(path, path) == true
+    if os.rename(path, path) then return true end
+    -- Windows refuses that while a file in the folder is open (always so for the project's own folder), and the
+    -- error code of REAPER's os.rename is the one of an earlier failure. io.open's is right: a folder answers
+    -- "permission denied" (13), a missing one "no such file" (2).
+    local f, _, code = io.open(path, "rb")
+    if f then f:close() end
+    return f ~= nil or code == 13
   end,
   remove = function(path) os.remove(path) end,
 }
@@ -5746,11 +5897,12 @@ local function run_command(cmd)
   if blocked then
     response = { id = cmd.id, success = false, error = blocked, timestamp = os.time() * 1000 }
   elseif handler then
+    local handler_start = reaper.time_precise()
+    if not internal then pcall(ext.resolve_fx_writes, cmd.type, cmd.params or {}) end
     if edit_lib_ok then
       local got, snapshot = pcall(edit_lib.before, cmd.type, cmd.params or {})
       before = got and snapshot or nil
     end
-    local handler_start = reaper.time_precise()
     local ok, data_or_err, err_msg = pcall(handler, cmd.params or {})
     handler_ms = (reaper.time_precise() - handler_start) * 1000
     -- A command that may have changed the project makes every cached render stale

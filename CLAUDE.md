@@ -253,9 +253,9 @@ Every tool that takes a `trackIndex` (except media item, MIDI, item/take, track-
 |------|------|-------------|
 | `add_fx` | `tools/fx.ts` | Add FX by name (partial match: "ReaEQ", "VST: Pro-Q 3") |
 | `remove_fx` | `tools/fx.ts` | Remove FX from chain by index |
-| `get_fx_parameters` | `tools/fx.ts` | List all FX params with current values and ranges |
+| `get_fx_parameters` | `tools/fx.ts` | List all FX params with current values and ranges; `includeOptions` adds the choices of stepped ones |
 | `analyze_fx` | `tools/fx.ts` | Analyze FX parameters with filtering and pagination |
-| `set_fx_parameter` | `tools/fx.ts` | Set FX parameter (normalized 0.0-1.0) |
+| `set_fx_parameter` | `tools/fx.ts` | Set FX parameter by index or name, to a value (normalized 0.0-1.0) or a named choice |
 | `set_fx_enabled` | `tools/fx.ts` | Enable or disable (bypass) an FX plugin |
 | `set_fx_offline` | `tools/fx.ts` | Set FX online/offline (offline = no CPU, preserves settings) |
 | `setup_fx_chain` | `tools/batch.ts` | **Batch** add multiple FX with initial parameters in one call |
@@ -834,7 +834,7 @@ Audiobox Aesthetics predictor (CC-BY 4.0)
 - **JSON-RPC methods**: `analyze` (aesthetics, with optional `normalizeLufs`), `analyze_audio` (loudness/spectrum/reference, `sidecar/analysis.py`), `align` (cross-correlation delay + polarity), `verify_edit` (`sidecar/verify.py`: compensated null + discontinuity check on an edit's result), `loudness_curve` / `stereo_bands` / `masking` (`sidecar/mixcheck.py`), `separate` (Demucs, `sidecar/separation.py`: model loaded once per process, CUDA/MPS/CPU with a CPU fallback, `REAPER_MCP_SEPARATION_DEVICE` overrides; a separation call gets its own timeout, ~90 s + 3 s per audio second), `transients` (per-band spectral-flux onsets: low <150 Hz, mid, high >4 kHz, each band scaled to its own 99th percentile so a kick counts as much as a hat; dominant band by mean per-bin log rise; tempo from the onset autocorrelation), `chroma` (12-bin pitch-class energy, per segment for chords), `chords` / `chords_status` (lv-chordia, `sidecar/chords.py`, opt-in: Harte-labelled segments in file seconds; a range is cut to a temp WAV first; the TS side maps the labels onto the bar/beat grid by largest overlap in `chords.ts` and takes the key from the chords' tones weighted by duration).
 - **Audio loading**: always `soundfile` (`analysis.load_audio`). torchaudio 2.9+ removed `info()` and moved `load()` to torchcodec, so never call `torchaudio.load`/`torchaudio.info`; `torchaudio.functional` (filters, resampling) is fine.
 - **Loudness**: `analysis.py` implements ITU-R BS.1770-4 (K-weighting, 400 ms blocks, -70/-10 gates, channels summed) and EBU 3342 LRA; `tests/test_analysis.py` checks them against the EBU 3341/3342 reference signals.
-- **Lifecycle**: Sidecar receives SIGTERM when the MCP server receives SIGINT/SIGTERM. Managed via `getSidecarClient().shutdown()` in `main.ts`.
+- **Lifecycle**: Sidecar receives SIGTERM when the MCP server receives SIGINT/SIGTERM or its client closes stdin. Managed via `getSidecarClient().shutdown()` in `main.ts`.
 - **One request at a time**: `sidecar.ts` queues requests, so a timeout counts only that request's work; one that waited `QUEUE_WAIT_MS` (5 min) behind an earlier request (a long separation) is refused as busy (`error.type=busy`) and the sidecar keeps running.
 - **Auto-restart**: If the sidecar crashes, one restart is attempted automatically. If restart fails, the tool returns a clear error.
 - **Script refresh**: every sidecar spawn first copies the build's `server.py` and modules over the installed ones, so an update (which never re-runs `setup-sidecar`) cannot leave an old `server.py` without the new methods.

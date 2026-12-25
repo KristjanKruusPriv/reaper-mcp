@@ -150,6 +150,110 @@ describe('mcp_bridge.lua over file IPC', () => {
     expect((res.data?.notableParams as Array<{ name: string }>).map((p) => p.name)).toEqual(['Global Gain']);
   });
 
+  // A plugin built like a channel strip with over 1,000 parameters: modules and bands with a switch each, named choices
+  describe('a large plugin with modules', () => {
+    const RACK = `
+      local P = {
+        { "Gain dB", -3, -12, 12 }, { "Equalizer included", 1, 0, 1 }, { "Equalizer Bank 0 Band 1 enabled", 1, 0, 1 },
+        { "Equalizer Bank 0 Band 1 shape", 0, 0, 2 }, { "Equalizer Bank 0 Band 1 gain", 4, -30, 30 },
+        { "Equalizer Bank 0 Band 2 enabled", 0, 0, 1 }, { "Equalizer Bank 0 Band 2 gain", 5, -30, 30 },
+        { "Clarity included", 0, 0, 1 }, { "Clarity amount", 50, 0, 100 }, { "Clarity Bank 0 tilt", 1, 0, 2 },
+        { "Limiter bypass", 1, 0, 1 }, { "Limiter ceiling", -1, -20, 0 },
+        { "Imager soft_bypass", 1, 0, 1 }, { "Imager Bank 0 width", 1.2, 0, 2 }, { "Tape bank1_bypass", 1, 0, 1 }, { "Tape Bank 1 drive", 3, 0, 9 },
+        { "Dynamics comp.enabled", 0, 0, 1 }, { "Dynamics comp_ratio", 4, 1, 9 }, { "Dynamics threshold_hold", 2, 0, 9 },
+      }
+      local TEXT = { [3] = { [0] = "Bell", "Low Shelf", "High Pass" } }
+      for i, p in ipairs(P) do if p[3] == 0 and p[4] == 1 then TEXT[i - 1] = { [0] = "Off", "On" } end end
+      local function text(p, v) return TEXT[p] and TEXT[p][math.floor(v + 0.5)] or string.format("%g", v) end
+      reaper.TrackFX_GetNumParams = function() return #P end
+      reaper.TrackFX_GetParamName = function(tr, fx, p) return true, P[p + 1][1] end
+      reaper.TrackFX_GetParam = function(tr, fx, p) return P[p + 1][2], P[p + 1][3], P[p + 1][4] end
+      reaper.TrackFX_SetParam = function(tr, fx, p, v) P[p + 1][2] = v return true end
+      reaper.TrackFX_GetFormattedParamValue = function(tr, fx, p) return true, text(p, P[p + 1][2]) end
+      reaper.TrackFX_GetParameterStepSizes = function(tr, fx, p) return TEXT[p] ~= nil, 1 end
+      reaper.TrackFX_FormatParamValueNormalized = function(tr, fx, p, n) return true, text(p, P[p + 1][3] + n * (P[p + 1][4] - P[p + 1][3])) end
+      reaper.TrackFX_GetPreset = function() return true, "" end
+    `;
+    const AT = { trackIndex: 0, fxIndex: 0 };
+    const start = async () => {
+      const bridge = await startBridge('{ tracks = { { name = "Vox", fx = { "CLAP: Rack" } } } }');
+      await bridge.lua(RACK);
+      return bridge;
+    };
+    const names = (list: unknown) => (list as Array<{ name: string }>).map((p) => p.name);
+
+    it('lists the choices of a stepped parameter, and reads chosen parameters', async () => {
+      const bridge = await start();
+      const res = await bridge.send('get_fx_parameters', { ...AT, namePattern: 'Band 1 shape', includeOptions: true });
+      expect(res.data?.parameters).toEqual([expect.objectContaining({
+        index: 3, options: [{ value: 0, text: 'Bell' }, { value: 1, text: 'Low Shelf' }, { value: 2, text: 'High Pass' }],
+      })]);
+      expect(names((await bridge.send('get_fx_parameters', { ...AT, paramIndices: '0,11' })).data?.parameters)).toEqual(['Gain dB', 'Limiter ceiling']);
+    });
+
+    it('refuses duplicate exact names and lists both indices without writing either value', async () => {
+      const bridge = await start();
+      await bridge.lua(`
+        local name = reaper.TrackFX_GetParamName
+        reaper.TrackFX_GetParamName = function(tr, fx, p)
+          if p == 0 or p == 10 then return true, "Wet" end
+          return name(tr, fx, p)
+        end
+      `);
+      for (const paramName of ['Wet', 'wet']) {
+        const res = await bridge.send('set_fx_parameter', { ...AT, paramName, value: 0.5 });
+        expect(res.error).toContain('0 "Wet", 10 "Wet"');
+      }
+      expect(await bridge.lua('return (reaper.TrackFX_GetParam(nil, 0, 0))')).toBe(-3);
+      expect(await bridge.lua('return (reaper.TrackFX_GetParam(nil, 0, 10))')).toBe(1);
+    });
+
+    it('sets a parameter by name and a choice by its text', async () => {
+      const bridge = await start();
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramName: 'equalizer bank 0 band_1 shape', valueText: 'high pass' })).data)
+        .toMatchObject({ paramIndex: 3, name: 'Equalizer Bank 0 Band 1 shape', asked: 2, value: 2, formatted: 'High Pass' });
+      const batch = await bridge.send('set_multiple_fx_parameters', { updates: [
+        { ...AT, paramName: 'Clarity included', valueText: 'On' }, { ...AT, paramName: 'gain dB', value: -6 }, { ...AT, paramName: 'reverb', value: 1 },
+      ] });
+      expect(batch.data).toMatchObject({ updated: 2, total: 3, parameters: [{ paramIndex: 7, value: 1 }, { paramIndex: 0, value: -6 }] });
+      expect(batch.data?.errors).toEqual([expect.stringContaining('Track 0 fx 0: no parameter is called "reverb"')]);
+    });
+
+    it('takes On and Off for a switch that only shows 1 and 0, and for nothing else', async () => {
+      const bridge = await start();
+      await bridge.lua('reaper.TrackFX_FormatParamValueNormalized = function(tr, fx, p, n) return true, string.format("%g", n) end');
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramName: 'Limiter bypass', valueText: 'off' })).data).toMatchObject({ value: 0 });
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramName: 'Limiter bypass', valueText: 'On' })).data).toMatchObject({ value: 1 });
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramIndex: 3, valueText: 'On' })).error).toContain('no named choices');
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramName: 'Gain dB', valueText: 'On' })).error).toContain('no named choices');
+    });
+
+    it('flags only the last write of a parameter that a batch sets twice', async () => {
+      const bridge = await start();
+      const batch = await bridge.send('set_multiple_fx_parameters', { updates: [{ ...AT, paramIndex: 0, value: 5 }, { ...AT, paramIndex: 0, value: -3 }] });
+      const read = batch.data?.parameters as Array<Record<string, unknown>>;
+      expect(read.map((p) => [p.value, p.unconfirmed, p.asked])).toEqual([[-3, undefined, undefined], [-3, undefined, undefined]]);
+    });
+
+    it('changes nothing when a name is not whole, the arguments disagree, or a choice does not exist', async () => {
+      const bridge = await start();
+      const several = await bridge.send('set_fx_parameter', { ...AT, paramName: 'Equalizer gain', value: 1 });
+      expect(several.error).toContain('It could be 4 "Equalizer Bank 0 Band 1 gain", 6 "Equalizer Bank 0 Band 2 gain"');
+      // One parameter has these words, but it is another one
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramName: 'Imager bypass', value: 0 })).error).toContain('It could be 12 "Imager soft_bypass"');
+      // "hold" is only inside "threshold"
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramName: 'Limiter hold', value: 0 })).error).toContain('no parameter is called');
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramIndex: 3, paramName: 'Limiter ceiling', value: 0 })).error).toContain('give one of the two');
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramIndex: 7, value: 0, valueText: 'On' })).error).toContain('not both');
+      const choice = await bridge.send('set_fx_parameter', { ...AT, paramIndex: 3, valueText: 'Notch' });
+      expect(choice.error).toContain('no choice "Notch": Bell, Low Shelf, High Pass');
+      expect((await bridge.send('set_fx_parameter', { ...AT, paramIndex: 4, valueText: 'loud' })).error).toContain('no named choices');
+      expect((await bridge.send('set_fx_parameter', { ...AT, value: 1 })).error).toContain('paramIndex (or paramName)');
+      expect((await bridge.send('get_fx_parameters', { ...AT, paramIndices: '3,4,6' })).data?.parameters)
+        .toEqual([3, 4, 6].map((index, i) => expect.objectContaining({ index, value: [0, 4, 5][i] })));
+    });
+  });
+
   describe('time signature', () => {
     // 7/8 at 96 BPM: numerator, denominator and tempo are all distinct, so a
     // swapped or shifted value can't pass by coincidence (4/4 at 120 would hide it).
@@ -359,8 +463,8 @@ describe('mcp_bridge.lua over file IPC', () => {
       });
       expect(res.data).toMatchObject({ updated: 2, total: 3, errors: ['Track 9 not found'] });
       expect(res.data?.parameters).toEqual([
-        { trackIndex: 0, fxIndex: 0, paramIndex: 2, value: 0.25, formatted: '6000.0' },
-        { trackIndex: 1, fxIndex: 0, paramIndex: 0, value: 0, formatted: '0.0' },
+        expect.objectContaining({ trackIndex: 0, fxIndex: 0, paramIndex: 2, value: 0.25, formatted: '6000.0' }),
+        expect.objectContaining({ trackIndex: 1, fxIndex: 0, paramIndex: 0, value: 0, formatted: '0.0', asked: -1 }),
       ]);
     });
 
@@ -555,6 +659,117 @@ describe('mcp_bridge.lua over file IPC', () => {
       expect(res.success, res.error).toBe(true);
       expect(res.data).toMatchObject({ name: 'ReaEQ / Gain' });
       expect(await bridge.lua('return reaper.begins - reaper.ends')).toBe(0);
+    });
+  });
+
+  // An undo point holds what the plugin has when the block ends; a CLAP has a new value only after its next audio block.
+  describe('FX parameter edits and their undo point', () => {
+    // Its one parameter has a new value after a few reads
+    const late = async () => {
+      const bridge = await startBridge('{ missing_fx = "Gone", tracks = { { name = "Vox", fx = { "CLAP: Late" } } } }');
+      await bridge.lua(`
+        reaper.CF_Json_Parse = false -- the no-op fake would answer for it
+        local has, sent, reads = 0, nil, 0
+        reaper.TrackFX_GetNumParams = function() return 1 end
+        reaper.TrackFX_SetParam = function(tr, fx, p, v) sent, reads = v, 0 return true end
+        reaper.TrackFX_GetParam = function(tr, fx)
+          if tr.fx[fx + 1].name ~= "CLAP: Late" then return 99, 0, 100 end
+          reads = reads + 1
+          if sent and reads > 5 then has, sent = sent, nil end
+          return has, -12, 12
+        end
+        local finish = reaper.Undo_EndBlock
+        reaper.Undo_EndBlock = function(...) in_undo = has return finish(...) end
+      `);
+      return bridge;
+    };
+    const set = { op: 'set_fx_params', track: 0, fx: 0, params: [{ index: 0, value: 6 }] };
+
+    it.each([
+      ['set_fx_parameter', { trackIndex: 0, fxIndex: 0, paramIndex: 0, value: 6 }],
+      ['set_multiple_fx_parameters', { updates: [{ trackIndex: 0, fxIndex: 0, paramIndex: 0, value: 3 }, { trackIndex: 0, fxIndex: 0, paramIndex: 0, value: 6 }] }],
+      ['setup_fx_chain', { trackIndex: 0, plugins: [{ fxName: 'CLAP: Late', parameters: [{ index: 0, value: 6 }] }] }],
+      ['run_plan', { ops: JSON.stringify([set]) }],
+    ])('%s ends the block once the plugin has the value', async (type, params) => {
+      const bridge = await late();
+      const res = await bridge.send(type, params);
+      expect(res.success, res.error).toBe(true);
+      expect(await bridge.lua('return in_undo')).toBe(6);
+      if (type === 'setup_fx_chain') {
+        const [plugin] = res.data?.plugins as Array<{ parameters: Array<Record<string, unknown>> }>;
+        expect(plugin.parameters[0]).toMatchObject({ index: 0, value: 6 });
+        expect(plugin.parameters[0].unconfirmed).toBeUndefined();
+      }
+    });
+
+    it('a failed plan waits as well, so that its revert takes the value back', async () => {
+      const bridge = await late();
+      const res = await bridge.send('run_plan', { ops: JSON.stringify([set, { op: 'add_fx', track: 0, fxName: 'Gone' }]) });
+      expect(res.error).toContain('plan reverted');
+      expect(await bridge.lua('return in_undo')).toBe(6);
+    });
+
+    it('a plan waits for the plugin it wrote to when another one takes its place', async () => {
+      const bridge = await late();
+      await bridge.lua(`
+        local add = reaper.TrackFX_AddByName
+        reaper.TrackFX_AddByName = function(tr, ...) add(tr, ...) table.insert(tr.fx, 1, table.remove(tr.fx)) return 0 end
+      `);
+      const res = await bridge.send('run_plan', { ops: JSON.stringify([set, { op: 'add_fx', track: 0, fxName: 'Other' }]) });
+      expect(res.success, res.error).toBe(true);
+      expect(await bridge.lua('return in_undo')).toBe(6);
+    });
+
+    it('reports an unconfirmed FX write on timeout, including when reverting a plan', async () => {
+      const bridge = await late();
+      await bridge.lua('reaper.TrackFX_GetParam = function() return 0, -12, 12 end');
+      const applied = await bridge.send('run_plan', { ops: JSON.stringify([set]) });
+      expect(applied.data).toMatchObject({ applied: 1, unconfirmed: true, unconfirmedFx: ['op 0 param 0'] });
+      const reverted = await bridge.send('run_plan', { ops: JSON.stringify([set, { op: 'add_fx', track: 0, fxName: 'Gone' }]) });
+      expect(reverted.error).toContain('unconfirmed');
+      expect(reverted.error).toContain('op 0 param 0');
+      expect(reverted.error).not.toContain('nothing was changed');
+      expect(await bridge.lua('return reaper.begins - reaper.ends')).toBe(0);
+    });
+
+    it('a plan ends its undo block when the track it wrote to is gone, or the wait fails', async () => {
+      for (const gone of ['reaper.ValidatePtr2 = function() return false end', 'reaper.ValidatePtr2 = function() error("no") end']) {
+        const bridge = await late();
+        await bridge.lua(`${gone}
+          local get, first = reaper.TrackFX_GetParam, true
+          reaper.TrackFX_GetParam = function(...) if first then first = false return get(...) end error("MediaTrack expected") end`);
+        const res = await bridge.send('run_plan', { ops: JSON.stringify([set]) });
+        expect(res.success, res.error).toBe(true);
+        expect(await bridge.lua('return reaper.begins - reaper.ends')).toBe(0);
+      }
+    });
+  });
+
+  describe('save_project with a path', () => {
+    // On Windows a folder with an open file in it cannot be renamed, and REAPER's os.rename then reports the code
+    // of an earlier failure (seen live). io.open of the folder tells: 13 when it is there, 2 when it is missing.
+    const saveWith = async (code: number, message: string, stale: number) => {
+      const bridge = await startBridge();
+      await bridge.lua(`
+        os.rename = function() return nil, "stale", ${stale} end
+        local open = io.open
+        io.open = function(path, ...) if path == "/reaper" then return nil, path .. ": ${message}", ${code} end return open(path, ...) end
+        reaper.EnumProjects = function() return 0, "/reaper/projects/Song.rpp" end
+        reaper.Main_SaveProjectEx = function(_, path) local f = assert(io.open(path, "w")); f:write("x"); f:close() end
+      `);
+      return bridge.send('save_project', { path: '/reaper/copy.rpp' });
+    };
+
+    it('saves into a folder that is in use', async () => {
+      const res = await saveWith(13, 'Permission denied', 2);
+      expect(res.success, res.error).toBe(true);
+      expect(res.data).toMatchObject({ saved: true, path: '/reaper/copy.rpp' });
+    });
+
+    it('refuses a missing folder', async () => {
+      const res = await saveWith(2, 'No such file or directory', 13);
+      expect(res.success).toBe(false);
+      expect(res.error).toMatch(/directory \/reaper does not exist/);
     });
   });
 });
