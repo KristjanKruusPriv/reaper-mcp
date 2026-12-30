@@ -6,6 +6,7 @@ How the mix skills recall and persist what they know.
 |------|-------|
 | **Reference knowledge** — genres, workflows, reference material | `~/.claude/knowledge/` (symlink to the repo's `knowledge/`, versioned in git) |
 | **Plugin knowledge + process lessons** | **LoreKit**, scope `project::reaper-mcp`, via the `memory.*` MCP tools — in two layers, below |
+| **Musical influences** — how a player plays (profile + drum grids) | **LoreKit**, same scope, `user::influences::…` — see `influences.md`; read only when a request names one |
 | **User preferences** — how this person likes to work with music and REAPER | **LoreKit**, same scope, a short list read at the start of every task — see [User preferences](#user-preferences) |
 
 ## The two layers
@@ -365,7 +366,8 @@ inline when the agent isn't available:
 1. **Research the web** (`WebSearch` / `WebFetch`): what it is, its category and
    character, key parameters, typical settings. Prefer the manufacturer's manual.
 2. **Test it on a scratch track** (`[MCP] plugin-research <TAG>`, never the user's
-   tracks): `get_fx_parameters` for the **real parameter names and indices** of
+   tracks): `get_fx_parameters` (200 at a time, go on with `offset` while
+   `hasMore`) for the **real parameter names and indices** of
    this build (ground truth). Probe the key params at 0/0.25/0.5/0.75/1 and read
    the formatted values back to get their scaling. Then delete the scratch track.
 3. **Write the record** above: research in the main sections, the verified param

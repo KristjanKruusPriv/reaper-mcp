@@ -29,7 +29,7 @@ interface Status {
   settings: { paused: boolean; readonly: boolean; openOnStart: boolean; dev: boolean; autostart: boolean };
   health: { sws: boolean; jsfx: boolean; outdated: boolean; autostart: boolean };
   web?: { stuck: number; limit: number };
-  control: { token: string; canRestart: boolean; canUpdate: boolean; canInstallSidecar?: boolean; sidecar?: { kind: string; state: string; log?: string[] }; reapack?: boolean; changed?: boolean; update?: { kind: string; state: string } };
+  control: { token: string; canRestart: boolean; canUpdate: boolean; restartCause: string; canInstallSidecar?: boolean; sidecar?: { kind: string; state: string; log?: string[] }; reapack?: boolean; changed?: boolean; update?: { kind: string; state: string } };
 }
 
 let engine: LuaEngine | undefined;
@@ -81,7 +81,7 @@ async function startBridge(setup = '', files: Record<string, string> = {}) {
         local body = f:read("a"); f:close()
         return body
       `);
-      return JSON.parse(body) as { success: boolean; error?: string; _page?: string };
+      return JSON.parse(body) as { success: boolean; error?: string; data?: unknown; _page?: string };
     },
     async set(key: string, value: string) {
       lua.global.set('V', value);
@@ -103,6 +103,10 @@ async function startBridge(setup = '', files: Record<string, string> = {}) {
     /** REAPER quits (or the script stops): runs the bridge's atexit handler. */
     async exit() {
       await lua.doString('on_exit()');
+    },
+    /** Start the installed script again without closing REAPER or clearing ExtState. */
+    async rerun() {
+      await lua.doString(`on_exit(); dofile("${SCRIPTS}mcp_bridge.lua")`);
     },
     async file(name: string): Promise<string | null> {
       return (await lua.doString(`
@@ -214,6 +218,7 @@ describe('measurement results in the log', () => {
   });
   it('reuses a track\'s render until a command that writes runs, and renders several tracks in one pass', async () => {
     const bridge = await startBridge(`
+      api.CF_Json_Parse = false
       local render = {}
       api.GetTempPath = function() return "/tmp/" end
       api.GetSetProjectInfo_String = function(_, k, v, set) if set then render[k] = v end return true, render[k] or "" end
@@ -234,6 +239,11 @@ describe('measurement results in the log', () => {
 
     // Reading changes nothing: still the same render
     await bridge.send('get_project_info');
+    expect(((await render()) as Res).data?.cached).toBe(true);
+
+    // So does previewing a plan
+    const preview = await bridge.send('run_plan', { ops: JSON.stringify([{ op: 'add_track', name: 'Bass' }]), dryRun: true });
+    expect(preview.data).toMatchObject({ dryRun: true, valid: true });
     expect(((await render()) as Res).data?.cached).toBe(true);
 
     // A command that writes makes it stale
@@ -1182,6 +1192,8 @@ describe('bridge settings from the status page', () => {
     expect(res.success).toBe(false);
     expect(res.error).toMatch(/paused by user/i);
     expect((await bridge.send('_session', {}, A)).success).toBe(true);
+    expect((await bridge.send('_bridge_diagnostics', {}, A)).success).toBe(true);
+    expect((await bridge.send('_log_result', { command: 'detect_vocal_pitch' }, A)).success).toBe(true);
     // detect_key reads MIDI through an internal command; pause stops it like the audio path
     const key = await bridge.send('_midi_pitch_profile', { trackIndex: 0 }, A);
     expect(key.success).toBe(false);
@@ -1189,6 +1201,16 @@ describe('bridge settings from the status page', () => {
 
     await bridge.set('cfg_paused', '0');
     expect((await bridge.send('get_project_info', {}, A)).success).toBe(true);
+  });
+
+  it('pause refuses internal pitch reads and writes', async () => {
+    const bridge = await startBridge();
+    await bridge.set('cfg_paused', '1');
+    for (const type of ['_get_take_pitch', '_pitch_lane_read', '_set_take_pitch', '_pitch_lane_write', '_pitch_lane_apply', '_chord_grid', '_item_range']) {
+      const res = await bridge.send(type, { trackIndex: 0, laneTrackIndex: 0, itemIndex: 0, points: '[]', notes: '[]' }, A);
+      expect(res.success, type).toBe(false);
+      expect(res.error, type).toMatch(/paused by user/i);
+    }
   });
 
   it('read-only mode allows inspection and blocks edits', async () => {
@@ -1201,6 +1223,62 @@ describe('bridge settings from the status page', () => {
 
     const { settings } = await bridge.status();
     expect(settings).toMatchObject({ readonly: true, paused: false });
+  });
+
+  it('read-only mode allows internal pitch reads and refuses pitch writes', async () => {
+    const bridge = await startBridge();
+    await bridge.set('cfg_readonly', '1');
+    expect((await bridge.send('_get_take_pitch', { trackIndex: 0 })).success).toBe(true);
+    expect((await bridge.send('_session')).success).toBe(true);
+    expect((await bridge.send('_bridge_diagnostics')).success).toBe(true);
+    // The fake has no MIDI lane; a read that reaches the handler is enough to show it was not gated
+    const lane = await bridge.send('_pitch_lane_read', { laneTrackIndex: 0 });
+    expect(lane.error ?? '').not.toMatch(/read-only mode/i);
+
+    for (const type of ['_set_take_pitch', '_pitch_lane_write', '_pitch_lane_apply', '_not_listed']) {
+      const res = await bridge.send(type, { trackIndex: 0, laneTrackIndex: 0, itemIndex: 0, points: '[]', notes: '[]' });
+      expect(res.success, type).toBe(false);
+      expect(res.error, type).toMatch(/read-only mode/i);
+    }
+  });
+
+  it('read-only mode lets a pitch lane dry run through, pause does not', async () => {
+    const bridge = await startBridge();
+    await bridge.set('cfg_readonly', '1');
+    const preview = await bridge.send('_pitch_lane_apply', { laneTrackIndex: 0, dryRun: true });
+    expect(preview.error ?? '').not.toMatch(/read-only mode/i);
+    for (const dryRun of [false, 'true', 1]) {
+      const res = await bridge.send('_pitch_lane_apply', { laneTrackIndex: 0, dryRun });
+      expect(res.error, String(dryRun)).toMatch(/read-only mode/i);
+    }
+
+    await bridge.set('cfg_readonly', '0');
+    await bridge.set('cfg_paused', '1');
+    const paused = await bridge.send('_pitch_lane_apply', { laneTrackIndex: 0, dryRun: true }, A);
+    expect(paused.success).toBe(false);
+    expect(paused.error).toMatch(/paused by user/i);
+  });
+
+  it('read-only mode previews a plan and changes nothing, and still refuses to apply it', async () => {
+    const bridge = await startBridge('api.CF_Json_Parse = false');
+    const trackCount = async () => ((await bridge.send('list_tracks')).data as unknown[]).length;
+    const before = await trackCount();
+    const ops = JSON.stringify([{ op: 'add_track', name: 'Bass' }]);
+
+    await bridge.set('cfg_readonly', '1');
+    const preview = await bridge.send('run_plan', { ops, dryRun: true, snapshotBefore: 'pre' });
+    expect(preview.error).toBeUndefined();
+    expect(preview.data).toMatchObject({ dryRun: true, valid: true, ops: [{ op: 'add_track' }] });
+    for (const dryRun of [undefined, false, 'true', 1]) {
+      const res = await bridge.send('run_plan', { ops, dryRun });
+      expect(res.success, String(dryRun)).toBe(false);
+      expect(res.error, String(dryRun)).toMatch(/read-only mode/i);
+    }
+    expect(await trackCount()).toBe(before);
+
+    await bridge.set('cfg_readonly', '0');
+    await bridge.set('cfg_paused', '1');
+    expect((await bridge.send('run_plan', { ops, dryRun: true }, A)).error).toMatch(/paused by user/i);
   });
 
   it('reports setup health', async () => {
@@ -1237,7 +1315,7 @@ describe('restart and update requests from the page', () => {
   it('restarts only for a request carrying this run\'s token', async () => {
     const bridge = await startBridge(SELF_RESTART);
     const { control } = await bridge.status();
-    expect(control).toMatchObject({ canRestart: true, canUpdate: false });
+    expect(control).toMatchObject({ canRestart: true, canUpdate: false, restartCause: 'startup' });
     expect(control.token).toMatch(/^[0-9a-f]{16}$/);
 
     await bridge.set('request', 'restart-0123456789abcdef');
@@ -1250,6 +1328,10 @@ describe('restart and update requests from the page', () => {
     await bridge.status();
     expect(await bridge.eval('action_options')).toBe(3); // this re-run starts the installed copy again
     expect(await bridge.eval('ran_command')).toBe(55555);
+    await bridge.rerun();
+    expect((await bridge.status()).control.restartCause).toBe('restart');
+    await bridge.rerun();
+    expect((await bridge.status()).control.restartCause).toBe('startup');
   });
 
   // setup wrote mcp_update.conf for a developer clone; the clone has scripts/update.sh
@@ -1257,6 +1339,29 @@ describe('restart and update requests from the page', () => {
     '/clone/scripts/update.sh': '',
     [`${SCRIPTS}mcp_update.conf`]: 'repo=/clone\nnode=/usr/local/bin/node\ndev=1\n',
   };
+
+  it.each(['update', 'rebuild'])('publishes %s on the new run after installing a changed script', async (kind) => {
+    const bridge = await startBridge(SELF_RESTART + '\nos.execute = function() return true end', DEV_CLONE);
+    const { control } = await bridge.status();
+    await bridge.set('request', `${kind}-${control.token}`);
+    await bridge.status();
+    await bridge.eval(`(function()
+      local script = assert(io.open("${SCRIPTS}mcp_bridge.lua", "a"))
+      script:write("\\n-- installed copy\\n"); script:close()
+      local result = assert(io.open("${BRIDGE_DIR}update.exit", "w"))
+      result:write("0\\n"); result:close()
+    end)()`);
+    await new Promise((resolve) => setTimeout(resolve, 1100)); // the bridge reads the exit file once a second
+    await bridge.status();
+    expect(await bridge.eval('ran_command')).toBe(55555);
+
+    await bridge.rerun();
+    const restarted = (await bridge.status()).control;
+    expect(restarted.restartCause).toBe(kind);
+    expect(restarted.token).not.toBe(control.token);
+    expect(restarted.update).toBeUndefined();
+    expect(await bridge.ext('restart_cause')).toBeNull();
+  });
 
   it('developer mode follows setup until the page chooses, and rebuilds the working tree', async () => {
     const bridge = await startBridge('os.execute = function(cmd) executed = cmd return true end', DEV_CLONE);

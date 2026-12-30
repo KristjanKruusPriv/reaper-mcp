@@ -244,6 +244,16 @@ Claude: Saved JST Gain Reduction Deluxe to LoreKit as plugins::joey-sturgis-tone
 
 Plugin records live in LoreKit (scope `project::reaper-mcp`); the record shape is in `knowledge/reference/memory-protocol.md`.
 
+### Adding a Player's Influence
+
+```
+You: /add-influence Sleep Token drums
+Claude: [researches, saves a profile and drum grids to LoreKit, says which traits are only guessed]
+You: Write an 8-bar verse groove influenced by Sleep Token
+```
+
+The records, the shared checklist and how `/editing` uses them are in `knowledge/reference/influences.md`, with one checklist per instrument beside it; the grid formats are in `knowledge/reference/drum-grid.md` (`drum_grid_to_midi`) and `knowledge/reference/note-grid.md` (`note_grid_to_midi`, bass and guitar). Drums, bass and guitar have grid patterns; piano and synth have a checklist only. Only drums and ERRA's full band have eval results.
+
 ## Autonomous Mode (Allow All Tools)
 
 By default Claude Code asks permission for each MCP tool call. `reaper-mcp init` (run by `scripts/install.sh`) configures `~/.claude/settings.json` to allow all REAPER tools. If you need to set this up manually, add to your project's `.claude/settings.json` (or `~/.claude/settings.json` for global):
@@ -330,7 +340,7 @@ What differs from Claude Code:
   files in `.claude/skills/`. A client that does not load skills still has every
   tool, without the mixing workflow; pasting a skill's `SKILL.md` into the chat
   gets you most of it.
-- **Context budget:** the server lists all 193 tools (about 51k tokens of schemas)
+- **Context budget:** the server lists all 196 tools (about 51k tokens of schemas)
   at once. `list_tool_categories` gives a compact overview, but clients still load
   every schema. Local models need a context window of 64k or more.
 
@@ -388,12 +398,12 @@ out of version control.
 ```
 reaper-mcp/
 ├── apps/
-│   ├── reaper-mcp-server/        # MCP server (193 tools, esbuild bundle)
+│   ├── reaper-mcp-server/        # MCP server (196 tools, esbuild bundle)
 │   └── bridge-ui/                # Bridge status page (React → one self-contained HTML file)
 ├── libs/protocol/                # Shared TypeScript types
 ├── libs/extension-api/           # The contract extensions are written against (docs/EXTENSIONS.md)
 ├── extensions/                   # Opt-in extensions: vital (synth patches), helix (.hlx presets)
-├── .claude/skills/               # Mix skills (/mixer, /critique, /mastering, /editing, /teach, /learn-plugin, /make-plugin, /new-extension, /mix-memory)
+├── .claude/skills/               # Mix skills (/mixer, /critique, /mastering, /editing, /teach, /learn-plugin, /add-influence, /make-plugin, /new-extension, /mix-memory)
 ├── knowledge/                    # AI mix engineer knowledge base (symlinked into ~/.claude/knowledge)
 │   ├── genres/                   # Genre mixing conventions
 │   ├── workflows/                # Step-by-step mixing workflows
@@ -435,7 +445,8 @@ pnpm install
 pnpm nx run-many --target=build      # Build all
 pnpm nx run-many --target=lint       # Lint all
 pnpm nx run-many --target=test       # Test all (470+ tests)
-pnpm nx run-many --target=build,lint,test  # Everything
+pnpm nx run-many --target=build,typecheck,lint,test  # Everything
+pnpm nx run-many --target=typecheck --skip-nx-cache  # After changing a test in apps/*/src or extensions/*/src: the cached typecheck ignores tests (those in libs/ are never type-checked)
 ```
 
 See [DEVELOPMENT.md](../DEVELOPMENT.md) for the full dev workflow including running from source, MCP Inspector, and bridge update details.

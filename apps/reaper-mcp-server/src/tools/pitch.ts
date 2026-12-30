@@ -184,11 +184,23 @@ interface Detection {
 
 const round = (x: number, digits = 4) => Math.round(x * 10 ** digits) / 10 ** digits;
 
+/** The range to detect in, or why detection cannot run. Touches nothing, so ask before `replace` clears an envelope. */
+function detectRange(args: DetectArgs): { start: number; end: number } | string {
+  if (!getSidecarClient().isAvailable()) return SIDECAR_NOT_INSTALLED_MSG;
+  if ((args.trackIndex == null) === (args.path == null)) return 'Give exactly one of trackIndex or path';
+  const start = args.startTime ?? args.filePosition ?? 0;
+  const end = args.endTime ?? start + DEFAULT_TRACK_SECONDS;
+  if (end <= start) return 'endTime must be greater than startTime';
+  if (end - start > MAX_OFFLINE_SECONDS) return `Range too long: max ${MAX_OFFLINE_SECONDS} s per call`;
+  return { start, end };
+}
+
 async function detect(args: DetectArgs, withContour = false): Promise<Detection | string> {
+  const range = detectRange(args);
+  if (typeof range === 'string') return range;
+  const { start, end } = range;
   const sidecar = getSidecarClient();
-  if (!sidecar.isAvailable()) return SIDECAR_NOT_INSTALLED_MSG;
   const { trackIndex, path } = args;
-  if ((trackIndex == null) === (path == null)) return 'Give exactly one of trackIndex or path';
   const options = {
     key: args.key ?? 'auto',
     scale: args.scale ?? 'major',
@@ -198,16 +210,12 @@ async function detect(args: DetectArgs, withContour = false): Promise<Detection 
     minNoteMs: args.minNoteMs ?? 80,
     ...(withContour ? { withContour: true } : {}),
   };
-  const position = args.filePosition ?? 0;
-  const start = args.startTime ?? position;
-  const end = args.endTime ?? start + DEFAULT_TRACK_SECONDS;
-  if (end <= start) return 'endTime must be greater than startTime';
-  if (end - start > MAX_OFFLINE_SECONDS) return `Range too long: max ${MAX_OFFLINE_SECONDS} s per call`;
 
   let result: Record<string, unknown>;
   let offset: number;
   let warnings: string[] | undefined;
   if (path != null) {
+    const position = args.filePosition ?? 0;
     if (start < position) return `startTime ${start} is before the file starts (filePosition ${position})`;
     result = await sidecar.detectPitch({ path, startTime: start - position, endTime: end - position, ...options });
     // The sidecar's times are seconds into the file, already shifted by its startTime
@@ -249,12 +257,24 @@ async function itemsInRange(trackIndex: number, startTime: number, endTime: numb
   return (res.data as ItemsReply).items ?? [];
 }
 
+const CLEARED_NOTE = 'The old Pitch envelope was already cleared; undo in REAPER restores it (one step per change, newest first).';
+const isGateRefusal = (message: string | undefined) => /^(Paused by user|Read-only mode)/.test(message ?? '');
+const withClearedNote = (message: string, cleared: number) => (cleared > 0 ? `${message} ${CLEARED_NOTE}` : message);
+/** For a result that succeeded: the measured items whose old envelope `replace` cleared and nothing in `written` replaced. */
+const leftCleared = (measured: ItemInfo[], written: { itemIndex: number }[]) => {
+  const clearedItems = measured
+    .filter((i) => i.envelopePoints > 0 && !written.some((w) => w.itemIndex === i.itemIndex))
+    .map((i) => i.itemIndex);
+  return clearedItems.length > 0 ? { clearedItems, note: CLEARED_NOTE } : {};
+};
+
 /**
  * The audio items in range, ready to be measured: refuses (returns the message) when there is none, or when one has a
  * Pitch envelope and `replace` is off; with `replace` the old envelope is cleared first, so detection hears the audio as recorded.
+ * `onCleared` runs after each clear, so the caller can say so when a later step fails.
  */
 async function itemsToMeasure(
-  trackIndex: number, start: number, end: number, replace: boolean | undefined,
+  trackIndex: number, start: number, end: number, replace: boolean | undefined, onCleared: () => void,
 ): Promise<ItemInfo[] | string> {
   const items = await itemsInRange(trackIndex, start, end);
   if (typeof items === 'string') return items;
@@ -265,10 +285,11 @@ async function itemsToMeasure(
     return `${which} already has a take Pitch envelope, and detecting through it would measure the corrected audio. Pass replace: true to clear it first, or clear it in REAPER`;
   }
   for (const item of withEnvelope) {
-    const cleared = await sendCommand('_set_take_pitch' as Parameters<typeof sendCommand>[0], {
+    const res = await sendCommand('_set_take_pitch' as Parameters<typeof sendCommand>[0], {
       trackIndex, itemIndex: item.itemIndex, replace: true, points: '[]',
     });
-    if (!cleared.success) return cleared.error ?? 'could not clear the Pitch envelope';
+    if (!res.success) return res.error ?? 'could not clear the Pitch envelope';
+    onCleared();
   }
   return items;
 }
@@ -334,13 +355,13 @@ export function registerPitchTools(server: McpServer): void {
     async (args) => {
       const startedAt = Date.now();
       const log = (e?: string) => logToolResult('correct_vocal_pitch', args, startedAt, null, e);
-      const fail = (message: string) => {
+      let cleared = 0; // old Pitch envelopes `replace` has cleared
+      const fail = (reason: string) => {
+        const message = withClearedNote(reason, cleared);
         log(message);
         return error(message);
       };
       try {
-        const start = args.startTime ?? 0;
-        const end = args.endTime ?? start + DEFAULT_TRACK_SECONDS;
         // A lane made by create_pitch_lane remembers what was sung: apply it as it stands, with no detection
         if (args.fromTargets != null) {
           const applied = await sendCommand('_pitch_lane_apply' as Parameters<typeof sendCommand>[0], {
@@ -358,6 +379,9 @@ export function registerPitchTools(server: McpServer): void {
           if (applied.error !== 'NO_STORED_LANE') return fail(applied.error ?? '_pitch_lane_apply failed');
           // An older lane remembers nothing: fall through to detecting again
         }
+        const range = detectRange(args);
+        if (typeof range === 'string') return fail(range);
+        const { start, end } = range;
         if (args.dryRun) {
           const existing = await itemsInRange(args.trackIndex, start, end);
           if (typeof existing === 'string') return fail(existing);
@@ -365,7 +389,7 @@ export function registerPitchTools(server: McpServer): void {
             return fail('A dry run would hear the existing Pitch envelope; clear it first (replace: true on a real run) or detect on a copy');
           }
         }
-        const items = await itemsToMeasure(args.trackIndex, start, end, args.replace);
+        const items = await itemsToMeasure(args.trackIndex, start, end, args.replace, () => { cleared++; });
         if (typeof items === 'string') return fail(items);
 
         const d = await detect(args);
@@ -384,7 +408,7 @@ export function registerPitchTools(server: McpServer): void {
         const plan = { ...d.summary, total: d.notes.length, toCorrect: todo.length };
         if (args.dryRun || todo.length === 0) {
           log();
-          return text({ dryRun: Boolean(args.dryRun), ...plan, items: items.map((i) => i.itemIndex), notes: d.notes });
+          return text({ dryRun: Boolean(args.dryRun), ...plan, items: items.map((i) => i.itemIndex), ...leftCleared(items, []), notes: d.notes });
         }
 
         const failed: { start: number; reason: string }[] = [];
@@ -408,7 +432,8 @@ export function registerPitchTools(server: McpServer): void {
             ...(keepMode ? {} : { pitchMode, pitchSubMode: args.pitchSubMode }),
           });
           if (!res.success) {
-            for (const n of mine) failed.push({ start: n.start, reason: res.error ?? '_set_take_pitch failed' });
+            if (written.length === 0 && isGateRefusal(res.error)) return fail(res.error as string);
+            for (const n of mine) failed.push({ start: n.start, reason: withClearedNote(res.error ?? '_set_take_pitch failed', item.envelopePoints) });
             continue;
           }
           const data = res.data as { insertedPoints: number; created: boolean; pitchMode?: unknown };
@@ -419,7 +444,7 @@ export function registerPitchTools(server: McpServer): void {
           if (!applied.includes(n) && !failed.some((f) => f.start === n.start)) failed.push({ start: n.start, reason: 'the note is not inside one item' });
         }
         log(applied.length === 0 ? 'no note could be corrected' : undefined);
-        return text({ ...plan, corrected: applied.length, failed, items: written, notes: applied });
+        return text({ ...plan, corrected: applied.length, failed, items: written, ...leftCleared(items, written), notes: applied });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }
@@ -446,15 +471,18 @@ export function registerPitchTools(server: McpServer): void {
     },
     async (args) => {
       const startedAt = Date.now();
-      const fail = (message: string) => {
+      let cleared = 0; // old Pitch envelopes `replace` has cleared
+      const fail = (reason: string) => {
+        const message = withClearedNote(reason, cleared);
         logToolResult('create_pitch_lane', args, startedAt, null, message);
         return error(message);
       };
       try {
-        const start = args.startTime ?? 0;
-        const end = args.endTime ?? start + DEFAULT_TRACK_SECONDS;
-        const items = await itemsToMeasure(args.trackIndex, start, end, args.replace);
-        if (typeof items === 'string') return fail(items);
+        const range = detectRange(args);
+        if (typeof range === 'string') return fail(range);
+        const { start, end } = range;
+        const measured = await itemsToMeasure(args.trackIndex, start, end, args.replace, () => { cleared++; });
+        if (typeof measured === 'string') return fail(measured);
         const d = await detect(args, true);
         if (typeof d === 'string') return fail(d);
         if (d.notes.length === 0) return fail('No sung notes found in that range');
@@ -478,15 +506,15 @@ export function registerPitchTools(server: McpServer): void {
         });
         if (!res.success) return fail(res.error ?? '_pitch_lane_write failed');
         const lane = res.data as { laneTrackIndex: number };
-        let applied: unknown;
+        let applied: { items?: { itemIndex: number; points: number }[] } | undefined;
         if (autoApply) {
           const done = await sendCommand('_pitch_lane_apply' as Parameters<typeof sendCommand>[0], { laneTrackIndex: lane.laneTrackIndex });
-          if (!done.success) return fail(`The lane is drawn on track ${lane.laneTrackIndex}, but applying it failed: ${done.error}`);
+          if (!done.success) return fail(`The lane is drawn on track ${lane.laneTrackIndex}, but applying it failed: ${done.error ?? 'unknown error'}`);
           const { notes: _n, ...rest } = done.data as Record<string, unknown>;
           applied = rest;
         }
         logToolResult('create_pitch_lane', args, startedAt, null);
-        return text({ ...d.summary, ...lane, total: d.notes.length, autoApply, ...(applied ? { applied } : {}) });
+        return text({ ...d.summary, ...lane, total: d.notes.length, autoApply, ...(applied ? { applied } : {}), ...leftCleared(measured, (applied?.items ?? []).filter((i) => i.points > 0)) });
       } catch (err) {
         return fail(err instanceof Error ? err.message : String(err));
       }

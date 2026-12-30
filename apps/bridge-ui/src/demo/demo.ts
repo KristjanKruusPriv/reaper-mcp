@@ -1,7 +1,7 @@
 import type { BridgeSettings, BridgeStatus, SettingKey } from '../lib/status.js';
 
 import { DEMO_CALLS } from './demo-calls.js';
-import { DEMO_KNOWLEDGE } from './demo-plugins.js';
+import { DEMO_KNOWLEDGE, withSiteNotes } from './demo-plugins.js';
 import { DRAWER_EXAMPLES, EDIT_EXAMPLES, MEASUREMENT_EXAMPLES, type Example } from './examples.js';
 import { LOG_MAX } from '../lib/log.js';
 import { commandKind, speedOf, type CommandEntry } from '../lib/commands.js';
@@ -121,6 +121,7 @@ const PLAIN_CALLS: CommandEntry[] = Object.entries(DEMO_CALLS).flatMap(([c, para
  * keeps drawing new calls from them, so every tool and every view the page can show is one click away.
  */
 export function createDemo({ now = Date.now, random = Math.random, tour = false, instance }: { now?: () => number; random?: () => number; tour?: boolean; /** Draw the page of a second REAPER with this name (`?demo&instance=background`) */ instance?: string } = {}): Demo {
+  const knowledge = withSiteNotes(DEMO_KNOWLEDGE);
   const startedAt = now() - 47 * 60_000;
   let n = 0;
   let errors = 0;
@@ -152,11 +153,14 @@ export function createDemo({ now = Date.now, random = Math.random, tour = false,
     const r = random();
     const session = t - startedAt > 25 * 60_000 && r > 0.75 ? sessions[1] : r > 0.9 && t - startedAt < 25 * 60_000 ? sessions[2] : sessions[0];
     let ok = from ? from.ok : random() > 0.06;
+    const p = from ? from.p : JSON.stringify(params);
+    // The one logged command the bridge previews in read-only mode (`ext.previews` in mcp_bridge.lua)
+    const preview = c === 'run_plan' && JSON.parse(p ?? '{}').dryRun === true;
     let e = from ? from.e : ok ? undefined : ERRORS[Math.floor(random() * ERRORS.length)];
     if (settings.paused) {
       ok = false;
       e = 'Paused by user in the MCP Bridge window. Ask the user to resume agent control.';
-    } else if (settings.readonly && commandKind(c) === 'write') {
+    } else if (settings.readonly && !preview && commandKind(c) === 'write') {
       ok = false;
       e = `Read-only mode is on in the MCP Bridge window: '${c}' would change the project. Ask the user to turn read-only off.`;
     }
@@ -164,8 +168,8 @@ export function createDemo({ now = Date.now, random = Math.random, tour = false,
     if (!ok) errors += 1;
     const ms = from && !settings.paused ? base : ok || !settings.paused ? Math.round(base * (0.5 + random() * 1.5) * 100) / 100 : 0.01;
     const entry: CommandEntry = from?.src
-      ? { n, t, c, ms, ok, src: from.src, p: from.p }
-      : { n, t, c, ms, ok, s: session.id, p: from ? from.p : JSON.stringify(params) };
+      ? { n, t, c, ms, ok, src: from.src, p }
+      : { n, t, c, ms, ok, s: session.id, p };
     const result = ok ? (from ? from.r : fakeResult(c, random)) : undefined;
     if (result) entry.r = result;
     if (e) entry.e = e;
@@ -234,7 +238,7 @@ export function createDemo({ now = Date.now, random = Math.random, tour = false,
           sessions: [...sessions].sort((a, b) => b.last - a.last),
           settings: { ...settings },
           health: { sws: true, jsfx: true, autostart: true, outdated: typeof location !== 'undefined' && new URLSearchParams(location.search).has('outdated') },
-          knowledge: DEMO_KNOWLEDGE,
+          knowledge,
         },
         history: { v: 1, size: BUCKET_MS, b: [...buckets.values()].sort((a, b) => a[0] - b[0]) },
         longHistory: { v: 1, tiers: long.map((map, i) => ({ size: LONG_SIZES[i], b: [...map.values()].sort((a, b) => a[0] - b[0]) })) },

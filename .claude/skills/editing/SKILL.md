@@ -7,7 +7,8 @@ description: >
   arrangements, audio stem separation, and A/B-testing variations in fixed lanes.
   Changes notes and items, not levels or FX; use /mixer for those. Use when asked
   to edit, rewrite, tighten, comp, change the groove, compare parts, turn humming
-  or beatboxing into music, or split a recording into stems. Triggers on "edit
+  or beatboxing into music, or split a recording into stems. Also writes parts in a saved
+  player's style when the request names that influence ("drums influenced by X"). Triggers on "edit
   the drums", "align the backing vocals", "change the chorus", "make a variation", "A/B these takes",
   "comp this", "tighten the timing", "compose from this recording", "turn my
   humming into a song", "split stems", "/editing".
@@ -96,8 +97,36 @@ decide what to do. Explain mode is never on otherwise.
    and carry on (or bootstrap it when the user asked for the plugin by name). LoreKit
    not connected: say so once and use the built-in read only.
 
+## Parts influenced by a player
+
+Only when the request names an influence ("influenced by X", "like X would play it"). A saved
+influence has no effect on any other request: don't read it.
+
+1. Load `~/.claude/knowledge/reference/influences.md`, the instrument's checklist and its grid format
+   (`drum-grid.md` for drums, `note-grid.md` for bass) next to it (in a clone: `knowledge/reference/`). They are in the knowledge folder, not in this
+   skill's folder.
+2. **Read the profile by its key**, before writing anything, one key per `memory.read` call (`scope` and
+   `key`, never a `refs` list):
+   `memory.read { scope: "project::reaper-mcp", key: "user::influences::<artist-slug>/<instrument>" }`
+   (`Sleep Token` → `sleep-token`; no instrument named: the one of the part being written). Don't use
+   `memory.search` to find it; a search can miss a record that a read returns. **Writing more than one
+   part, or a part against existing ones:** first read `user::influences::<artist-slug>/composition`; it
+   says which part leads (write that one first) and how the others lock to it. Then read the pattern
+   records the job needs: the same key plus the types its checklist names (drums `/grooves`, `/fills`,
+   `/polyrhythms`, `/cymbals`; bass `/riffs`, `/fills`; guitar `/riffs`, `/leads`, `/chords`, `/fills`).
+3. Follow "Using an influence" in `influences.md`: start from the traits that identify the player most.
+   Drums, bass and guitar: write a new grid and convert it (`drum_grid_to_midi`, or `note_grid_to_midi` with
+   the project's chords), check the `characteristics` it returns (guitar returns none: check the targets
+   yourself) and revise, then `import_midi_file`. Piano and synth have no grid converter: write the notes
+   (`insert_midi_notes`) and check them against the targets yourself. Heavy unless the user asks for light;
+   two names are a blend.
+
 ## Writing and rewriting MIDI
 
+- **Drum parts:** write a grid (`~/.claude/knowledge/reference/drum-grid.md`) and convert it with `drum_grid_to_midi`
+  (kit note map, triplets and odd meters included) instead of counting beats by hand.
+- **Bass parts:** a note grid (`note-grid.md`: chord degrees per step) and `note_grid_to_midi` with the chord
+  progression and the bass plugin's keyswitches.
 - **Fast path for a whole part:** generate one `.mid` per instrument with a node
   script (480 PPQ, a tempo and 4/4 meta event, an end-of-track at the last bar
   line), then `import_midi_file { path, trackIndex, position }`. Thousands of

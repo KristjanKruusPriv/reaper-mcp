@@ -1,0 +1,130 @@
+---
+name: add-influence
+description: >
+  Researches how a player plays and saves it as a musical influence in LoreKit: a profile with one row per
+  playing characteristic, each with a target and its source (measured, user, researched, guessed or
+  unknown), the traits that identify the player most, and grid patterns. Takes the user's own description
+  of the player, and optionally audio or MIDI. /editing then writes parts in that style when asked. Drums,
+  bass, guitar, piano and synth (patterns for drums and bass so far). Use when asked to "add an influence",
+  "learn how <player> plays", "save <band>'s drum style", or "/add-influence <artist> <instrument>".
+argument-hint: '<artist or band> <drums|bass|guitar|piano|synth|composition> [your own description] [audio or MIDI file]'
+license: MIT
+metadata:
+  author: mthines
+  version: '2.3.0'
+  workflow_type: applied
+  tags:
+    - influences
+    - drums
+    - bass
+    - guitar
+    - piano
+    - synth
+    - midi
+    - reaper
+---
+
+# /add-influence
+
+Save how one player plays, so a later part "influenced by X" is strongly shaped by it. Read
+`~/.claude/knowledge/reference/influences.md` (in a clone: `knowledge/reference/influences.md`) for the
+record layout, the profile format, the shared checklist and the evidence marks, then the instrument's
+checklist next to it (`influences-drums.md`, `influences-bass.md`, ...). Drum patterns use
+`drum-grid.md`, bass patterns `note-grid.md`.
+
+The records go to the user's LoreKit layer. No `memory.*` tools: read
+`reference/lorekit-setup.md`, offer to set it up, and stop if the user declines.
+
+## 1. What to add
+
+Artist (or band) and instrument from the arguments; ask only for what is missing. The id is
+`<artist-slug>/<instrument>` (`sleep-token/drums`).
+
+`memory.read` of `user::influences::<id>`: when it exists, this is an update. Read its pattern records,
+keep what is there, and add or correct; never drop the user's own notes.
+
+**The user's own description** of the player, given with the request or later, is the strongest source
+there is after measurement. Mark each trait it names **user**, keep their words recognisable in "Do
+this", turn it into targets (mark the number guessed unless they gave one), and let it win over research
+and guesses that disagree. Rank what they stress under "Identifies them most".
+
+## 2. Research
+
+`WebSearch` / `WebFetch`, several searches: the player's name and gear interviews, lessons and
+breakdowns of their playing, playthroughs, tabs and transcriptions, reviews that describe the parts. Look
+song by song: which songs and sections show each trait, and who played on the record (a live member is not
+always the studio player). Go through the checklist row by row. Note the song and URL behind each claim;
+take traits from a tab, never its note sequences into a shared pattern. A claim no source
+supports is **guessed**, however sure you feel; a row you have nothing for is **unknown**.
+
+## 3. Supplied audio or MIDI (optional)
+
+Only when the user gave a file. Label everything from it **measured**, name the song and section it came
+from (`measured (Caramel, verse)`), and every pattern copied from MIDI `origin::transcribed`.
+
+- **MIDI:** `add_track` a scratch track named `[MCP] influence <artist>`, `import_midi_file { path, trackIndex }`
+  onto it (no `newTracks`: that would add other tracks), read it with `get_midi_notes`, then `delete_track` it.
+  Exact notes and velocities: the best source there is.
+- **Audio:** `measure_reference_audio { song, path }` (or their stems as `bassPath`, `drumsPath`,
+  `guitarPath`), one call per section, with `bpm` when known. It separates, measures and deletes what it
+  made. **Never use `separate_stems` for reference audio** (it keeps its stems), never copy the user's file,
+  never change or delete it, and put no audio in LoreKit, the project, a report or a pull request. Keep the
+  numbers and the song's name only. It measures bass and drums. From a full mix only the drums and the bass
+  register are worth keeping; bass note length and locking need their recorded stems. It cannot tell synth
+  bass from bass guitar, ghost notes from bleed or a tom from a snare: don't claim those from it. A missing sidecar: say what it
+  needs (`reaper-mcp setup-sidecar --with-separation`) and go on with research.
+
+**Never fetch audio yourself** from streaming services or video sites. Without the user's files, say which
+songs and sections would help most.
+
+## 4. Write the profile and patterns
+
+The profile: the ranked traits, then one row for every id of the shared checklist and the instrument's,
+in the format in `influences.md`. Keep it short.
+
+Patterns are grids, not prose, in the pattern records the instrument's checklist names. Drums:
+
+- `grooves`: 4-8, by section (verse, chorus, heavy section, soft section)
+- `fills`: 8-16, each labelled by type, length, speed and where it is used; cover the types this player uses
+- `polyrhythms`: the cross-rhythms they use, each over enough bars to show it resolving
+- `cymbals`: how they accent: small crashes, splashes, chinas, bell, hat openness
+
+Bass and guitar: the records their checklist describes, as note grids in chord degrees.
+
+`composition` is the band, not a player: follow `influences-composition.md` (which part leads, how the
+parts lock together), and save a profile only, with no pattern records.
+
+Make the examples as dense and particular as the player is: a fill record of plain tom runs teaches
+nothing. Write them yourself to show the traits (`origin::original`); never reconstruct a specific
+song's part from memory. Meters and subdivisions: the ones the player uses.
+
+**Check every grid with its converter** (`drum_grid_to_midi`, `note_grid_to_midi`) before saving it: fix what it refuses, and compare the
+`characteristics` it returns with your targets, so the examples show what the profile says. The `.mid` it
+writes is only the check; place nothing in the project.
+
+Piano and synth have no grid converter yet: save the profile, say that it has no patterns.
+
+## 5. Save
+
+One `memory.write` for the profile and one per pattern record:
+
+```text
+memory.write {
+  scope: "project::reaper-mcp",
+  key:   "user::influences::<id>",            # /grooves, /fills, /polyrhythms, /cymbals
+  value: "<markdown, shapes in influences.md>",
+  tags:  ["influence", "influence::<id>", "layer::user"],   # pattern records add origin::original or origin::transcribed
+  kind:  "signal",
+  host:  "mixing",
+  trigger: "manual",
+  source_agent: "add-influence"
+}
+```
+
+No `ttl_days`. A write replaces the record, so read before updating.
+
+## 6. Report
+
+The ranked traits, what came from the user's own description, what is only guessed or unknown and what
+audio or MIDI would settle it, how many patterns of each type were saved, and one example request
+("a 16-bar verse and chorus influenced by <artist>, heavily").

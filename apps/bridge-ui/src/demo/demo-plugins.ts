@@ -1,4 +1,4 @@
-import type { KnowledgeFeed, PluginRecord } from '../features/plugins/index.js';
+import { localRecords, siteRecords, type KnowledgeFeed, type PluginRecord } from '../features/plugins/index.js';
 
 // Fixture for the Plugins view in `?demo`: the real built-in records (as of 2026-10-27), a few learned ones,
 // and an installed list shaped like a typical setup.
@@ -105,7 +105,7 @@ const IDS: Record<string, string> = {
 
 // Who taught the mixer what, as the `contributor::` tags carry it: the ?demo banner thanks them. The hosted demo reads the
 // live credits from a build-time snapshot (scripts/snapshot-contributors.mjs); these real records stand in when there is none
-// (local ?demo, tests, a build that could not reach LoreKit), each credited to the person who really added it.
+// (local ?demo, tests, a build that could not reach the records endpoint), each credited to the person who really added it.
 interface Credited {
   key: string;
   name: string;
@@ -154,14 +154,38 @@ export function demoKnowledge(snapshot: unknown): KnowledgeFeed {
   const added: PluginRecord[] = credited
     .filter((c) => !fixtures.has(c.key))
     .map((c) => ({ key: c.key, name: c.name, vendor: c.vendor, category: c.category, layer: 'built-in', matches: [], updatedAt: c.updatedAt, preview: '', contributors: c.contributors }));
+  const records: PluginRecord[] = [
+    ...RECORDS.map((r) => ({ ...r, ...(IDS[r.key] ? { id: IDS[r.key] } : {}), ...(byKey.has(r.key) ? { contributors: byKey.get(r.key)?.contributors } : {}) })),
+    ...added,
+  ];
   return {
     installed: INSTALLED.map((name) => ({ name, type: name.split(':')[0] })),
-    records: [
-      ...RECORDS.map((r) => ({ ...r, ...(IDS[r.key] ? { id: IDS[r.key] } : {}), ...(byKey.has(r.key) ? { contributors: byKey.get(r.key)?.contributors } : {}) })),
-      ...added,
-    ],
+    records,
+    library: localRecords(records),
     ...SESSION,
   };
 }
 
+/** Offline, for stories and tests; the running demo adds the real notes with `withSiteNotes` */
 export const DEMO_KNOWLEDGE: KnowledgeFeed = demoKnowledge(__CONTRIBUTORS_SNAPSHOT__);
+
+/** `feed` with each built-in record's real notes, read from the site's cached endpoint when a plugin is opened, as the bridge's page does */
+export function withSiteNotes(feed: KnowledgeFeed): KnowledgeFeed {
+  const records = feed.records.map((r) => (r.layer === 'built-in' ? { ...r, preview: undefined } : r));
+  return {
+    ...feed,
+    records,
+    library: {
+      ...localRecords(records),
+      record: async (key, signal) => {
+        try {
+          return await siteRecords.record(key, signal);
+        } catch (error) {
+          const own = feed.records.find((r) => r.key === key);
+          if (own?.preview) return own;
+          throw error;
+        }
+      },
+    },
+  };
+}

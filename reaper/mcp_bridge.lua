@@ -68,6 +68,62 @@ ext.plain_name = function(name)
   local s = (name or ""):lower():gsub("[%s_%./:%-]+", " "):gsub("(%a)(%d)", "%1 %2")
   return (s:match("^%s*(.-)%s*$"))
 end
+-- Is what this switch controls off? The shown text decides, because some plugins count the other way round
+-- (Darkglass Ultra's "Pedal Bypass" shows "Off" at 1, with the pedal on); the value does when the text says neither.
+-- "Inactive" on a bypass can mean both, so it is not listed.
+ext.off_texts = {
+  bypass = { on = true, bypassed = true, off = false, active = false },
+  switch = { off = true, inactive = true, disabled = true, on = false, active = false, enabled = false },
+}
+ext.is_off = function(track, fx_idx, p, bypass)
+  local _, text = reaper.TrackFX_GetFormattedParamValue(track, fx_idx, p, "")
+  local off = ext.off_texts[bypass and "bypass" or "switch"][ext.plain_name(text)]
+  if off ~= nil then return off end
+  local value, lo, hi = reaper.TrackFX_GetParam(track, fx_idx, p)
+  return value ~= nil and value == (bypass and (hi or 1) or (lo or 0))
+end
+-- Settings behind a switched-off module or band ("Equalizer Band 3 enabled" off, "Limiter bypass" on) are not
+-- heard. Returns a function: is this parameter behind one? The switches themselves are not. Also returns the
+-- outermost of those switches, so a summary can tell what is off and by which parameter it is turned on.
+-- "Chorus Active" does not switch "Chorus 2" when that has a switch of its own: it is another module. Where the
+-- numbers start at the first one ("Cab 1", "Cab 2"), the plain switch is the master of them all.
+ext.inactive = function(track, fx_idx, param_count)
+  local off, own, any, switched = {}, {}, false, {}
+  local switches = { included = true, enabled = true, used = true, active = true, on = true, enable = true }
+  for p = 0, param_count - 1 do
+    local _, name = reaper.TrackFX_GetParamName(track, fx_idx, p, "")
+    local group, last = ext.plain_name(name):match("^(.+) (%S+)$")
+    if group and (switches[last] or last == "bypass") then
+      group = group:match("^(.+) soft$") or group -- "Equalizer soft_bypass" switches the Equalizer
+      own[group] = true
+      if ext.is_off(track, fx_idx, p, last == "bypass") then
+        off[group] = off[group] or {}
+        off[group][p], any = true, true
+        switched[#switched + 1] = { index = p, name = name }
+      end
+    end
+  end
+  local function behind(name, p)
+    if not any then return false end
+    local plain = ext.plain_name(name)
+    local space = plain:find(" ", 1, true)
+    while space do
+      local by = off[plain:sub(1, space - 1)]
+      if by and not by[p] then
+        local head, number = plain:sub(1, space), plain:match("^%d%S*", space + 1)
+        local separate = number and own[head .. number] and not (own[head .. "0"] or own[head .. "1"])
+        if not separate then return true end
+      end
+      space = plain:find(" ", space + 1, true)
+    end
+    return false
+  end
+  local outer = {}
+  for _, s in ipairs(switched) do
+    if #outer < 64 and not behind(s.name, s.index) then outer[#outer + 1] = s end
+  end
+  return behind, outer
+end
 -- The texts of a stepped parameter with the value each one stands for; nil when they are only numbers
 ext.param_options = function(track, fx_idx, p, lo, hi)
   if not (reaper.TrackFX_GetParameterStepSizes and reaper.TrackFX_FormatParamValueNormalized) then return nil end
@@ -554,7 +610,7 @@ local function is_param_non_default(val, min_val, max_val, formatted)
   -- Check formatted value for common "off/default" indicators
   local lower = formatted:lower()
   if lower == "off" or lower == "none" or lower == "unused"
-     or lower == "0.0 db" or lower == "0.00 db"
+     or lower == "0 db" or lower == "0.0 db" or lower == "0.00 db"
      or lower == "0 %" or lower == "0.0 %" or lower == "0.00 %" then
     return false
   end
@@ -939,6 +995,30 @@ function handlers.get_fx_parameters(params)
   if name_pattern then name_pattern = name_pattern:lower() end
   local changed_only = params.changedOnly
 
+  -- Every word in any place, for a pattern that is not in a name as it stands ("Compressor mode" for
+  -- "Vintage Compressor Bank 0 mode"). A number is a whole one: 1 is not in "Band 10".
+  local words
+  if name_pattern then
+    local literal = false
+    for p = 0, param_count - 1 do
+      local _, pname = reaper.TrackFX_GetParamName(track, fx_idx, p)
+      if pname:lower():find(name_pattern, 1, true) then literal = true; break end
+    end
+    if not literal then
+      words = {}
+      for w in name_pattern:gmatch("%S+") do words[#words + 1] = w end
+    end
+  end
+  local function named(pname)
+    if not words then return pname:lower():find(name_pattern, 1, true) ~= nil end
+    for _, w in ipairs(words) do
+      local number = w:match("^%d+$")
+      if not pname:lower():find(number and "%f[%d]" .. w .. "%f[%D]" or w, 1, not number) then return false end
+    end
+    return #words > 0
+  end
+  local inactive = changed_only and ext.inactive(track, fx_idx, param_count)
+
   -- Collect matching params
   local matched = {}
   local wanted -- only these indices (the server reads writes back with it)
@@ -953,14 +1033,14 @@ function handlers.get_fx_parameters(params)
 
     local include = not wanted or wanted[p] == true
 
-    -- Name filter: case-insensitive substring
-    if include and name_pattern and not pname:lower():find(name_pattern, 1, true) then
+    -- Name filter: case-insensitive substring, else every word
+    if include and name_pattern and not named(pname) then
       include = false
     end
 
     -- Changed-only filter
     if include and changed_only then
-      include = is_param_non_default(val, min_val, max_val, formatted or "")
+      include = is_param_non_default(val, min_val, max_val, formatted or "") and not inactive(pname, p)
     end
 
     if include then
@@ -1087,6 +1167,7 @@ function handlers.analyze_fx(params)
   local notable = {}
   local eq_bands = nil
   local comp_settings = nil
+  local switched_off = nil
 
   if plugin_type == "eq" then
     local band_params
@@ -1124,10 +1205,12 @@ function handlers.analyze_fx(params)
       end
     end
   else
-    -- Generic: return all non-default params
+    -- Generic: return all non-default params, without those behind a switched-off module or band
+    local inactive
+    inactive, switched_off = ext.inactive(track, fx_idx, param_count)
     for p = 0, param_count - 1 do
       local par = all_params[p]
-      if is_param_non_default(par.value, par.minValue, par.maxValue, par.formattedValue) then
+      if is_param_non_default(par.value, par.minValue, par.maxValue, par.formattedValue) and not inactive(par.name, p) then
         notable[#notable + 1] = {
           index = par.index, name = par.name,
           value = par.value, formattedValue = par.formattedValue,
@@ -1147,6 +1230,7 @@ function handlers.analyze_fx(params)
     eqBands = eq_bands,
     compressorSettings = comp_settings,
     notableParams = notable,
+    switchedOff = switched_off and #switched_off > 0 and switched_off or nil,
   }
 end
 
@@ -4735,13 +4819,12 @@ end
 function handlers.quantize_midi(params) return ext.midi.run("quantize", params) end
 function handlers.transform_midi(params) return ext.midi.run("transform", params) end
 function handlers.import_midi_file(params) return ext.midi.run("import", params) end
--- Internal (detect_key on a MIDI track): not logged, not counted, but refused while paused,
+-- Internal (detect_key on a MIDI track): not logged, not counted. Pause still refuses it,
 -- since it answers an agent's tool call (a read, so read-only mode allows it)
 handlers["_midi_pitch_profile"] = function(params) return ext.midi.run("pitch_profile", params) end
 -- Internal, likewise: detect_chords' bar/beat grid (+ MIDI profiles), and an item's range (itemIndex)
 handlers["_chord_grid"] = function(params) return ext.midi.run("chord_grid", params) end
 handlers["_item_range"] = function(params) return ext.midi.run("item_range", params) end
-ext.paused_too = { _midi_pitch_profile = true, _chord_grid = true, _item_range = true }
 
 -- =============================================================================
 -- Arrangement: copy items, insert/remove time, copy a section, process items
@@ -5072,8 +5155,19 @@ local READONLY_ALLOW = {
   snapshot_list = true, render_track_to_wav = true, render_tracks_to_wav = true,
   play = true, stop = true, set_cursor_position = true, set_time_selection = true,
 }
+-- `_` commands used to skip pause and read-only entirely. Housekeeping still does
+-- (sessions, the page's tool log, diagnostics). Agent-facing internals do not:
+-- reads pass read-only, writes do not, and pause refuses every one of them.
+ext.housekeeping = { _session = true, _log_result = true, _bridge_diagnostics = true }
+ext.internal_reads = {
+  _get_take_pitch = true, _pitch_lane_read = true,
+  _midi_pitch_profile = true, _chord_grid = true, _item_range = true,
+}
+-- Writes whose dry run returns before the first write: read-only lets them through with dryRun == true exactly
+ext.previews = { run_plan = true, _pitch_lane_apply = true }
 local function readonly_allows(cmd_type)
-  if READONLY_ALLOW[cmd_type] then return true end
+  if type(cmd_type) ~= "string" then return false end
+  if READONLY_ALLOW[cmd_type] or ext.housekeeping[cmd_type] or ext.internal_reads[cmd_type] then return true end
   for _, p in ipairs(READONLY_PREFIXES) do
     if cmd_type:sub(1, #p) == p then return true end
   end
@@ -5159,9 +5253,11 @@ local function update_config()
   return conf
 end
 
-local function restart_bridge()
+local function restart_bridge(cause)
   log_event("bridge_restart", {})
   reaper.set_action_options(3)
+  -- Nonpersistent ExtState survives the script restart, but not a REAPER restart.
+  reaper.SetExtState(STATUS_SECTION, "restart_cause", cause, false)
   reaper.Main_OnCommand(script_cmd_id, 0)
 end
 
@@ -5283,7 +5379,7 @@ local function check_control(now)
         if not installing then start_update(action) end
       elseif sidecar_job.flags[action] then
         if not (update and update.state == "running") then sidecar_job.start(action) end
-      elseif action == "restart" and can_restart then restart_bridge() return
+      elseif action == "restart" and can_restart then restart_bridge(action) return
       -- `reaper-mcp instance stop` off macOS: File: Quit REAPER (40004), which asks about unsaved changes itself.
       -- Only an instance obeys, so a stray request can never close the REAPER a person works in.
       elseif action == "quit" and ext.instance then log_event("bridge_quit", {}) reaper.Main_OnCommand(40004, 0) return end
@@ -5305,10 +5401,10 @@ local function check_control(now)
   if update.state == "done" then os.remove(SOURCE_CHANGES) end -- re-checked against the new install
   log_event("bridge_update_end", { exitCode = code })
   status_dirty = true
-  -- The installer replaced this script: load the new copy (the page reloads when startedAt changes)
+  -- If the installer replaced this script, load the new copy and tell the page why it restarted.
   if update.state == "done" and can_restart then
     local installed = script_path and read_file(script_path)
-    if installed and installed ~= script_source then restart_bridge() end
+    if installed and installed ~= script_source then restart_bridge(update.kind) end
   end
 end
 
@@ -5361,6 +5457,7 @@ local function control_status()
     token = control_token,
     canRestart = can_restart,
     canUpdate = can_update,
+    restartCause = status.restartCause,
     -- Where releases come from: "npm" (an npm install updates itself) or "clone" (git pull)
     updateSource = update_source,
     -- This running copy is ReaPack's (Scripts/reaper-mcp/MCP Bridge/): ReaPack, not npm or git, updates the REAPER side
@@ -5886,10 +5983,12 @@ local function run_command(cmd)
   local before -- what a write is about to change, for its edit view
 
   local internal = type(cmd.type) == "string" and cmd.type:sub(1, 1) == "_"
+  local housekeeping = type(cmd.type) == "string" and ext.housekeeping[cmd.type]
+  local preview = ext.previews[cmd.type] and type(cmd.params) == "table" and cmd.params.dryRun == true
   local blocked
-  if (not internal or ext.paused_too[cmd.type]) and cfg("cfg_paused") then
+  if not housekeeping and cfg("cfg_paused") then
     blocked = "Paused by user in the MCP Bridge window. Ask the user to resume agent control."
-  elseif not internal and cfg("cfg_readonly") and not readonly_allows(cmd.type) then
+  elseif cfg("cfg_readonly") and not preview and not readonly_allows(cmd.type) then
     blocked = "Read-only mode is on in the MCP Bridge window: '" .. tostring(cmd.type)
       .. "' would change the project. Ask the user to turn read-only off."
   end
@@ -5906,7 +6005,7 @@ local function run_command(cmd)
     local ok, data_or_err, err_msg = pcall(handler, cmd.params or {})
     handler_ms = (reaper.time_precise() - handler_start) * 1000
     -- A command that may have changed the project makes every cached render stale
-    if ext.render.ok and not internal and not readonly_allows(cmd.type) then ext.render.lib.note_write() end
+    if ext.render.ok and not internal and not preview and not readonly_allows(cmd.type) then ext.render.lib.note_write() end
 
     if not ok then
       -- pcall caught a Lua runtime error — handler crashed
@@ -6103,6 +6202,9 @@ end
 -- One function holds the whole startup: the main chunk is at Lua's 200-locals limit
 local function run_bridge()
 local function start_bridge()
+  local cause = reaper.GetExtState(STATUS_SECTION, "restart_cause")
+  reaper.DeleteExtState(STATUS_SECTION, "restart_cause", false)
+  status.restartCause = (cause == "rebuild" or cause == "update" or cause == "restart") and cause or "startup"
   local web_port = find_web_port()
   -- A build that never installed the status page (the Claude plugin) has nothing to open and no `reaper-mcp` command
   local page_installed = file_exists(reaper.GetResourcePath() .. "/reaper_www_root/mcp_bridge.html")

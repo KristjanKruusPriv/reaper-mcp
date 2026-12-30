@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from '@storybook/react-vite';
 import { expect, fn, userEvent, within } from 'storybook/test';
 import { exampleFeed } from '../demo/feed.js';
 import { Notices } from './Notices.js';
+import type { BridgeRequest } from './useBridgeRequest.js';
 
 const { status } = exampleFeed();
 const settings = { paused: false, readonly: false, openOnStart: true, dev: false, ...status.settings };
@@ -25,13 +26,40 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+/** The bridge stops re-applying pitch lanes in both modes, so the user's own piano-roll edits seem to do nothing */
+export const ReadOnlySaysPitchLaneEditsWait: Story = {
+  args: { release: null, settings: { ...settings, readonly: true } },
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByText(/Pitch lane edits wait until pause and read-only are both off/)).toBeVisible();
+  },
+};
+
+export const PauseSaysPitchLaneEditsWait: Story = {
+  args: { release: null, settings: { ...settings, paused: true } },
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByText(/Pitch lane edits wait until pause and read-only are both off/)).toBeVisible();
+  },
+};
+
 export const AFastDoubleClickOnUpdateSendsOneRequest: Story = {
   play: async ({ canvasElement, args }) => {
     const canvas = within(canvasElement);
     const update = canvas.getByRole('button', { name: 'Update' });
     await userEvent.dblClick(update);
     await expect(args.request).toHaveBeenCalledTimes(1);
-    await expect(args.request).toHaveBeenCalledWith('update');
+    await expect(args.request).toHaveBeenCalledWith('update', 'notice');
+    await expect(canvas.getByRole('button', { name: 'Starting…' })).toBeDisabled();
+  },
+};
+
+export const CancellingAnUpdateLeavesTheButtonAvailable: Story = {
+  args: { request: fn<BridgeRequest>().mockReturnValueOnce(false) },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const update = canvas.getByRole('button', { name: 'Update' });
+    await userEvent.click(update);
+    await expect(update).toBeEnabled();
+    await userEvent.click(update);
     await expect(canvas.getByRole('button', { name: 'Starting…' })).toBeDisabled();
   },
 };
